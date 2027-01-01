@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -37,11 +39,11 @@ type PagerDutyService struct {
 // Grafana types
 
 type GrafanaWebhook struct {
-	Status      string         `json:"status"`
-	Alerts      []GrafanaAlert `json:"alerts"`
+	Status      string            `json:"status"`
+	Alerts      []GrafanaAlert    `json:"alerts"`
 	GroupLabels map[string]string `json:"groupLabels"`
-	Title       string         `json:"title"`
-	Message     string         `json:"message"`
+	Title       string            `json:"title"`
+	Message     string            `json:"message"`
 }
 
 type GrafanaAlert struct {
@@ -67,25 +69,95 @@ type DevinSessionResponse struct {
 	SessionID string `json:"session_id"`
 }
 
+const maxBodyBytes = 1 << 20
+
+var requiredEnvs = []string{
+	"DEVIN_API_KEY",
+	"DEVIN_ORG_ID",
+	"PAGERDUTY_WEBHOOK_SECRET",
+	"GRAFANA_WEBHOOK_SECRET",
+}
+
+type bridge struct {
+	pagerDutySecret string
+	grafanaSecret   string
+	createSession   func(prompt string) (string, error)
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8090"
 	}
 
-	requiredEnvs := []string{"DEVIN_API_KEY", "DEVIN_ORG_ID"}
-	for _, env := range requiredEnvs {
-		if os.Getenv(env) == "" {
-			log.Fatalf("Required environment variable %s is not set", env)
-		}
+	if missing := missingEnvs(os.Getenv); len(missing) > 0 {
+		log.Fatalf("Required environment variables not set: %s", strings.Join(missing, ", "))
 	}
 
-	http.HandleFunc("/health", handleHealth)
-	http.HandleFunc("/pagerduty", handlePagerDuty)
-	http.HandleFunc("/grafana", handleGrafana)
+	b := &bridge{
+		pagerDutySecret: os.Getenv("PAGERDUTY_WEBHOOK_SECRET"),
+		grafanaSecret:   os.Getenv("GRAFANA_WEBHOOK_SECRET"),
+		createSession:   createDevinSession,
+	}
 
 	log.Printf("Alert bridge listening on :%s (endpoints: /pagerduty, /grafana, /health)", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	log.Fatal(http.ListenAndServe(":"+port, b.routes()))
+}
+
+func missingEnvs(getenv func(string) string) []string {
+	var missing []string
+	for _, env := range requiredEnvs {
+		if getenv(env) == "" {
+			missing = append(missing, env)
+		}
+	}
+	return missing
+}
+
+func (b *bridge) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", handleHealth)
+	mux.HandleFunc("/pagerduty", b.handlePagerDuty)
+	mux.HandleFunc("/grafana", b.handleGrafana)
+	return mux
+}
+
+// validSecret fails closed: an empty configured secret never authorizes a request.
+// The secret is accepted in X-Webhook-Secret or as "Authorization: Bearer <secret>",
+// which Grafana webhook contact points can send via their Authorization header settings.
+func validSecret(r *http.Request, secret string) bool {
+	if secret == "" {
+		return false
+	}
+	got := r.Header.Get("X-Webhook-Secret")
+	if got == "" {
+		scheme, token, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+		if ok && strings.EqualFold(scheme, "Bearer") {
+			got = strings.TrimSpace(token)
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
+}
+
+func readJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	defer r.Body.Close()
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
+		log.Printf("Error reading body: %v", err)
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		log.Printf("Error parsing webhook: %v", err)
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -93,33 +165,19 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "ok")
 }
 
-func handlePagerDuty(w http.ResponseWriter, r *http.Request) {
+func (b *bridge) handlePagerDuty(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Verify webhook secret if configured
-	webhookSecret := os.Getenv("PAGERDUTY_WEBHOOK_SECRET")
-	if webhookSecret != "" {
-		if r.Header.Get("X-Webhook-Secret") != webhookSecret {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	}
-
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		log.Printf("Error reading body: %v", err)
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !validSecret(r, b.pagerDutySecret) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	defer r.Body.Close()
 
 	var webhook PagerDutyWebhook
-	if err := json.Unmarshal(body, &webhook); err != nil {
-		log.Printf("Error parsing webhook: %v", err)
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readJSONBody(w, r, &webhook) {
 		return
 	}
 
@@ -151,7 +209,7 @@ Investigate this production incident using the !oncall playbook.
 		investigationSteps,
 	)
 
-	sessionURL, err := createDevinSession(prompt)
+	sessionURL, err := b.createSession(prompt)
 	if err != nil {
 		log.Printf("Error creating Devin session: %v", err)
 		http.Error(w, "failed to create devin session", http.StatusInternalServerError)
@@ -160,39 +218,22 @@ Investigate this production incident using the !oncall playbook.
 
 	log.Printf("Devin session created: %s", sessionURL)
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]string{
-		"status":        "created",
-		"devin_session": sessionURL,
-	})
+	fmt.Fprintf(w, `{"status":"created"}`)
 }
 
-func handleGrafana(w http.ResponseWriter, r *http.Request) {
+func (b *bridge) handleGrafana(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Verify webhook secret if configured
-	webhookSecret := os.Getenv("GRAFANA_WEBHOOK_SECRET")
-	if webhookSecret != "" {
-		if r.Header.Get("X-Webhook-Secret") != webhookSecret {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	}
-
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		log.Printf("Error reading body: %v", err)
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !validSecret(r, b.grafanaSecret) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	defer r.Body.Close()
 
 	var webhook GrafanaWebhook
-	if err := json.Unmarshal(body, &webhook); err != nil {
-		log.Printf("Error parsing Grafana webhook: %v", err)
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readJSONBody(w, r, &webhook) {
 		return
 	}
 
@@ -244,7 +285,7 @@ Investigate this production incident using the !oncall playbook.
 		investigationSteps,
 	)
 
-	sessionURL, err := createDevinSession(prompt)
+	sessionURL, err := b.createSession(prompt)
 	if err != nil {
 		log.Printf("Error creating Devin session: %v", err)
 		http.Error(w, "failed to create devin session", http.StatusInternalServerError)
@@ -253,10 +294,7 @@ Investigate this production incident using the !oncall playbook.
 
 	log.Printf("Devin session created: %s", sessionURL)
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]string{
-		"status":        "created",
-		"devin_session": sessionURL,
-	})
+	fmt.Fprintf(w, `{"status":"created"}`)
 }
 
 const investigationSteps = `
