@@ -131,8 +131,9 @@ func validSecret(r *http.Request, secret string) bool {
 	}
 	got := r.Header.Get("X-Webhook-Secret")
 	if got == "" {
-		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-			got = token
+		scheme, token, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+		if ok && strings.EqualFold(scheme, "Bearer") {
+			got = strings.TrimSpace(token)
 		}
 	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1

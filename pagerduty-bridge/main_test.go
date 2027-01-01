@@ -163,6 +163,9 @@ func TestAcceptsBearerAuthorization(t *testing.T) {
 		want int
 	}{
 		{"Bearer s3cret", http.StatusCreated},
+		{"bearer s3cret", http.StatusCreated},
+		{"BEARER   s3cret", http.StatusCreated},
+		{"Bearers3cret", http.StatusUnauthorized},
 		{"Bearer wrong", http.StatusUnauthorized},
 		{"Basic s3cret", http.StatusUnauthorized},
 		{"s3cret", http.StatusUnauthorized},
