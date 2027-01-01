@@ -156,3 +156,40 @@ func TestRejectsNonPost(t *testing.T) {
 		}
 	}
 }
+
+func TestAcceptsBearerAuthorization(t *testing.T) {
+	cases := []struct {
+		auth string
+		want int
+	}{
+		{"Bearer s3cret", http.StatusCreated},
+		{"Bearer wrong", http.StatusUnauthorized},
+		{"Basic s3cret", http.StatusUnauthorized},
+		{"s3cret", http.StatusUnauthorized},
+		{"Bearer ", http.StatusUnauthorized},
+	}
+	for _, ep := range endpoints {
+		for _, tc := range cases {
+			b, f := newTestBridge("s3cret", "s3cret")
+			req := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Authorization", tc.auth)
+			rec := httptest.NewRecorder()
+			b.routes().ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("%s %q: status = %d, want %d", ep.path, tc.auth, rec.Code, tc.want)
+			}
+			if tc.want != http.StatusCreated && len(f.prompts) != 0 {
+				t.Fatalf("%s %q: session created for unauthorized request", ep.path, tc.auth)
+			}
+		}
+	}
+
+	b, f := newTestBridge("", "")
+	req := httptest.NewRequest(http.MethodPost, "/grafana", strings.NewReader(grafanaBody))
+	req.Header.Set("Authorization", "Bearer ")
+	rec := httptest.NewRecorder()
+	b.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || len(f.prompts) != 0 {
+		t.Fatalf("unset secret with empty bearer: status = %d, sessions = %d", rec.Code, len(f.prompts))
+	}
+}

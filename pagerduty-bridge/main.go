@@ -123,11 +123,18 @@ func (b *bridge) routes() http.Handler {
 }
 
 // validSecret fails closed: an empty configured secret never authorizes a request.
+// The secret is accepted in X-Webhook-Secret or as "Authorization: Bearer <secret>",
+// which Grafana webhook contact points can send via their Authorization header settings.
 func validSecret(r *http.Request, secret string) bool {
 	if secret == "" {
 		return false
 	}
 	got := r.Header.Get("X-Webhook-Secret")
+	if got == "" {
+		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			got = token
+		}
+	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
 }
 
